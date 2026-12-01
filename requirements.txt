@@ -43,3 +43,4 @@ ultralytics==8.4.216
 ultralytics-platform==0.1.120
 ultralytics-thop==2.2.5
 urllib3==2.8.0
+lapx

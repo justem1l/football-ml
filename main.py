@@ -1,361 +1,196 @@
+import argparse
+from collections import defaultdict
+
 import cv2
 import numpy as np
-from collections import deque
-from sklearn.cluster import KMeans
 from ultralytics import YOLO
 
-INPUT_VIDEO = "match.mp4"
-OUTPUT_VIDEO = "output.mp4"
-MODEL_NAME = "yolo11n.pt"
+from utils import (
+    REFEREE, TEAM_A, TEAM_B,
+    estimate_pitch, fit_role_model, hex_to_lab, lab_to_bgr,
+    shirt_feature, stands_on_pitch, vote_track_role,
+)
 
-CONFIDENCE = 0.35
-SAMPLE_INTERVAL = 5
-MAX_SAMPLES = 400
-MIN_SAMPLES = 30
-
-REFEREE_HSV = np.array([30, 220, 220], dtype=np.float32)
-REFEREE_THRESHOLD = 35.0
-
-TEAM_COLORS = [
-    (255, 100, 0),
-    (0, 0, 255)
-]
-
-REFEREE_COLOR = (0, 255, 255)
-UNKNOWN_COLOR = (180, 180, 180)
-
-model = YOLO(MODEL_NAME)
+ROLE_COLORS = {
+    TEAM_A: (255, 100, 0),
+    TEAM_B: (0, 0, 255),
+    REFEREE: (0, 255, 255),
+}
+MIN_TRACK_FRAMES = 8 
 
 
-def extract_shirt_color(frame, box):
-    x1, y1, x2, y2 = map(int, box)
-
-    frame_height, frame_width = frame.shape[:2]
-
-    x1 = max(0, x1)
-    y1 = max(0, y1)
-    x2 = min(frame_width, x2)
-    y2 = min(frame_height, y2)
-
-    if x2 <= x1 or y2 <= y1:
-        return None
-
-    person = frame[y1:y2, x1:x2]
-
-    height, width = person.shape[:2]
-
-    if height < 20 or width < 10:
-        return None
-
-    shirt = person[
-        int(height * 0.15):int(height * 0.50),
-        int(width * 0.25):int(width * 0.75)
-    ]
-
-    if shirt.size == 0:
-        return None
-
-    hsv = cv2.cvtColor(shirt, cv2.COLOR_BGR2HSV)
-
-    pixels = hsv.reshape(-1, 3).astype(np.float32)
-
-    mask = (
-        (pixels[:, 1] > 40) &
-        (pixels[:, 2] > 40)
-    )
-
-    selected = pixels[mask]
-
-    if len(selected) < 10:
-        selected = pixels
-
-    if len(selected) == 0:
-        return None
-
-    color = np.median(selected, axis=0)
-
-    return color
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("input", nargs="?", default="match.mp4")
+    p.add_argument("--output", default="output.mp4")
+    p.add_argument("--model", default="yolo11m.pt",
+                   help="yolo11n.pt faster, yolo11m/l.pt more accurate")
+    p.add_argument("--imgsz", type=int, default=1280,
+                   help="more -> smaller players are more visible (slower)")
+    p.add_argument("--conf", type=float, default=0.3)
+    p.add_argument("--device", default=None, help="for example 0 or cpu")
+    p.add_argument("--referee-color", default=None,
+                   help='color of the judges uniform, for example "#000000" (optional)')
+    p.add_argument("--clusters", type=int, default=4,
+                   help="2 teams + referee + goalkeepers")
+    p.add_argument("--no-pitch-filter", action="store_true",
+                   help="do not discard people outside the lawn area")
+    p.add_argument("--show", action="store_true", help="show window")
+    return p.parse_args()
 
 
-def color_distance(color_a, color_b):
-    hue_difference = abs(
-        float(color_a[0]) - float(color_b[0])
-    )
+# --------------------------------------------------------------------------
+# Stage 1: detection + tracking + colors
+# --------------------------------------------------------------------------
+def analyse(args):
+    model = YOLO(args.model)
+    video = cv2.VideoCapture(args.input)
+    if not video.isOpened():
+        raise RuntimeError(f"Can not open the video: {args.input}")
+    total = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    hue_difference = min(
-        hue_difference,
-        180.0 - hue_difference
-    )
+    frames = []                      
+    track_feats = defaultdict(list)  
+    pitch = estimate_pitch(np.zeros((108, 192, 3), np.uint8))
 
-    saturation_difference = (
-        float(color_a[1]) - float(color_b[1])
-    )
-
-    value_difference = (
-        float(color_a[2]) - float(color_b[2])
-    )
-
-    return float(np.sqrt(
-        (2.0 * hue_difference) ** 2 +
-        (0.15 * saturation_difference) ** 2 +
-        (0.10 * value_difference) ** 2
-    ))
-
-
-def is_referee(color):
-    return (
-        color_distance(color, REFEREE_HSV)
-        < REFEREE_THRESHOLD
-    )
-
-
-def detect_people(frame):
-    results = model.predict(
-        frame,
-        classes=[0],
-        conf=CONFIDENCE,
-        verbose=False
-    )
-
-    detections = []
-
-    for result in results:
-        for box in result.boxes:
-            coordinates = (
-                box.xyxy[0].cpu().numpy()
-            )
-
-            shirt_color = extract_shirt_color(
-                frame,
-                coordinates
-            )
-
-            if shirt_color is None:
-                continue
-
-            detections.append(
-                (coordinates, shirt_color)
-            )
-
-    return detections
-
-
-def collect_team_samples(video):
-    samples = []
-
-    frame_index = 0
-
-    while len(samples) < MAX_SAMPLES:
-        success, frame = video.read()
-
-        if not success:
+    n = 0
+    while True:
+        ok, frame = video.read()
+        if not ok:
             break
 
-        frame_index += 1
+        if n % 15 == 0: 
+            pitch = estimate_pitch(frame)
 
-        if frame_index % SAMPLE_INTERVAL != 0:
-            continue
-
-        detections = detect_people(frame)
-
-        for _, color in detections:
-            if is_referee(color):
-                continue
-
-            samples.append(color)
-
-            if len(samples) >= MAX_SAMPLES:
-                break
-
-    return np.array(samples, dtype=np.float32)
-
-
-def train_team_classifier(samples):
-    if len(samples) < MIN_SAMPLES:
-        raise RuntimeError(
-            "Not enough shirt samples to identify teams."
-        )
-
-    classifier = KMeans(
-        n_clusters=2,
-        random_state=42,
-        n_init=10
-    )
-
-    classifier.fit(samples)
-
-    return classifier
-
-
-def classify_person(color, classifier):
-    if is_referee(color):
-        return "Referee", REFEREE_COLOR
-
-    team_id = int(
-        classifier.predict(
-            color.reshape(1, -1)
+        res = model.track(
+            frame, persist=True, classes=[0], conf=args.conf,
+            imgsz=args.imgsz, tracker="bytetrack.yaml",
+            device=args.device, verbose=False,
         )[0]
+
+        dets = []
+        if res.boxes is not None and len(res.boxes):
+            ids = (res.boxes.id.int().cpu().tolist()
+                   if res.boxes.id is not None else [-1] * len(res.boxes))
+            for tid, xyxy in zip(ids, res.boxes.xyxy.cpu().numpy()):
+                if not args.no_pitch_filter and not stands_on_pitch(frame, xyxy, pitch):
+                    continue
+                feat = shirt_feature(frame, xyxy, pitch)
+                if feat is None:
+                    continue
+                dets.append((tid, xyxy, feat))
+                if tid >= 0:
+                    track_feats[tid].append(feat)
+        frames.append(dets)
+
+        n += 1
+        if n % 100 == 0:
+            print(f"[1/2] analysis: {n}/{total} frames")
+
+    video.release()
+    return frames, track_feats
+
+
+# --------------------------------------------------------------------------
+# Role model
+# --------------------------------------------------------------------------
+def build_roles(args, frames, track_feats):
+    ids, feats, weights = [], [], []
+    for tid, fl in track_feats.items():
+        if len(fl) >= MIN_TRACK_FRAMES:
+            ids.append(tid)
+            feats.append(np.median(fl, axis=0))
+            weights.append(len(fl))
+
+    if len(feats) < 6:
+        feats = [d[2] for f in frames for d in f]
+        weights = [1] * len(feats)
+
+    referee_lab = hex_to_lab(args.referee_color) if args.referee_color else None
+    role_model = fit_role_model(
+        feats, weights, n_clusters=args.clusters, referee_lab=referee_lab
     )
 
-    return (
-        f"Team {chr(65 + team_id)}",
-        TEAM_COLORS[team_id]
-    )
+    track_roles = {tid: vote_track_role(fl, role_model)
+                   for tid, fl in track_feats.items()}
+    return role_model, track_roles
 
 
-def draw_detection(frame, box, label, color):
-    x1, y1, x2, y2 = map(int, box)
-
-    cv2.rectangle(
-        frame,
-        (x1, y1),
-        (x2, y2),
-        color,
-        2
-    )
-
-    cv2.putText(
-        frame,
-        label,
-        (x1, max(20, y1 - 10)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
-        color,
-        2
-    )
+def save_palette(role_model, path="palette.png"):
+    k = len(role_model.centers)
+    img = np.full((70, 150 * k, 3), 30, np.uint8)
+    for i, (c, role) in enumerate(zip(role_model.centers, role_model.roles)):
+        x = i * 150
+        img[:45, x:x + 150] = lab_to_bgr(c)
+        cv2.putText(img, role, (x + 5, 63), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, (255, 255, 255), 1)
+    cv2.imwrite(path, img)
 
 
-def process_video():
-    video = cv2.VideoCapture(INPUT_VIDEO)
-    print("Video opened:", video.isOpened())
-    print("Video path:", INPUT_VIDEO)
-    print("FPS:", video.get(cv2.CAP_PROP_FPS))
-    print("Frames:", video.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    if not video.isOpened():
-        raise RuntimeError(
-            f"Cannot open video: {INPUT_VIDEO}"
-        )
-
-    fps = video.get(cv2.CAP_PROP_FPS)
-
-    if fps <= 0:
-        fps = 25.0
-
-    width = int(
-        video.get(cv2.CAP_PROP_FRAME_WIDTH)
-    )
-
-    height = int(
-        video.get(cv2.CAP_PROP_FRAME_HEIGHT)
-    )
-
-    print("Collecting shirt samples...")
-
-    samples = collect_team_samples(video)
-    print("Collected samples:", len(samples))
-
-    print("Training team classifier...")
-
-    classifier = train_team_classifier(samples)
-
-    video.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-
+# --------------------------------------------------------------------------
+# Stage 2: drawing
+# --------------------------------------------------------------------------
+def render(args, frames, role_model, track_roles):
+    video = cv2.VideoCapture(args.input)
+    fps = video.get(cv2.CAP_PROP_FPS) or 25.0
+    w = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
     writer = cv2.VideoWriter(
-        OUTPUT_VIDEO,
-        fourcc,
-        fps,
-        (width, height)
+        args.output, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h)
     )
-
     if not writer.isOpened():
-        video.release()
-        raise RuntimeError(
-            "Cannot create output video."
-        )
-
-    frame_number = 0
+        raise RuntimeError("Can not create the output video")
 
     try:
-        while True:
-            success, frame = video.read()
-
-            if not success:
+        for n, dets in enumerate(frames):
+            ok, frame = video.read()
+            if not ok:
                 break
 
-            frame_number += 1
+            counts = {TEAM_A: 0, TEAM_B: 0, REFEREE: 0}
+            for tid, box, feat in dets:
+                role = track_roles.get(tid) or role_model.role_of(feat)
+                counts[role] += 1
+                x1, y1, x2, y2 = map(int, box)
+                color = ROLE_COLORS[role]
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(frame, role, (x1, max(20, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
 
-            detections = detect_people(frame)
-
-            counts = {
-                "Team A": 0,
-                "Team B": 0,
-                "Referee": 0
-            }
-
-            for box, shirt_color in detections:
-                label, color = classify_person(
-                    shirt_color,
-                    classifier
-                )
-
-                counts[label] += 1
-
-                draw_detection(
-                    frame,
-                    box,
-                    label,
-                    color
-                )
-
-            summary = (
-                f"Team A: {counts['Team A']}  "
-                f"Team B: {counts['Team B']}  "
-                f"Referees: {counts['Referee']}"
-            )
-
-            cv2.rectangle(
-                frame,
-                (0, 0),
-                (min(width, 650), 45),
-                (20, 20, 20),
-                -1
-            )
-
+            cv2.rectangle(frame, (0, 0), (min(w, 650), 45), (20, 20, 20), -1)
             cv2.putText(
                 frame,
-                summary,
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
-                (255, 255, 255),
-                2
+                f"Team A: {counts[TEAM_A]}  Team B: {counts[TEAM_B]}  "
+                f"Referees: {counts[REFEREE]}",
+                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2,
             )
-
             writer.write(frame)
 
-            cv2.imshow(
-                "Football ML Analysis",
-                frame
-            )
-
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-
-            if frame_number % 100 == 0:
-                print(
-                    f"Processed {frame_number} frames"
-                )
-
+            if args.show:
+                cv2.imshow("Football ML Analysis", frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+            if (n + 1) % 100 == 0:
+                print(f"[2/2] recording: {n + 1}/{len(frames)} frames")
     finally:
         video.release()
         writer.release()
         cv2.destroyAllWindows()
 
-    print(f"Output saved to {OUTPUT_VIDEO}")
+
+def main():
+    args = parse_args()
+    frames, track_feats = analyse(args)
+    print(f"Tracks found: {len(track_feats)}")
+
+    role_model, track_roles = build_roles(args, frames, track_feats)
+    for c, role, wgt in zip(role_model.centers, role_model.roles, role_model.weights):
+        print(f"  cluster {tuple(int(v) for v in c)} -> {role} (weight {int(wgt)})")
+    save_palette(role_model)
+
+    render(args, frames, role_model, track_roles)
+    print(f"Ready: {args.output} (cluster palette: palette.png)")
 
 
 if __name__ == "__main__":
-    process_video()
+    main()

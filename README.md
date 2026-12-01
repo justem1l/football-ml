@@ -1,5 +1,27 @@
-A Machine Learning Project that determines what football player assigns to which team.
+# football-ml
 
-This Project was created to be expanded into a more accurate and professional way of monitoring football highlights to determine whether a moment was an offside or not.
+Определяет, к какой команде относится каждый человек на футбольном видео (Team A / Team B / Referee).
 
-For now, it can only determine players by teams and referees.
+## Как работает:
+  1. YOLO + ByteTrack находят людей и присваивают им постоянные ID.
+  2. Для каждого человека берём цвет майки (без травы), в цветовом пространстве Lab.
+  3. Людей не на газоне (зрители, запасные) отбрасываем.
+  4. Усредняем цвет по ТРЕКУ и кластеризуем треки (2 команды + судья/вратари).
+  5. Метка трека = голосование по всем его кадрам -> рамки не мерцают.
+
+## Запуск
+```
+  python main.py match.mp4
+  python main.py match.mp4 --referee-color "#111111" --show
+```
+Полезные флаги:
+- `--model yolo11n.pt --imgsz 960` — быстрее, но хуже видит мелких игроков
+- `--referee-color "#111111"` — подсказать цвет формы судьи (сильно повышает точность судьи)
+- `--no-pitch-filter` — не отбрасывать людей вне газона (если газон определяется неверно)
+- `--show` — показывать окно во время записи
+
+После запуска смотрите `palette.png`: цвета найденных кластеров и их роли.
+Если там два кластера одного цвета или судья — не тот цвет, задайте `--referee-color` или измените `--clusters`.
+
+## Тесты
+`python tests/test_utils.py` (синтетические, проверяют только цветовую логику)
